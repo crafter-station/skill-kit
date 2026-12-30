@@ -1,11 +1,60 @@
 import type { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { ProgressReporter } from "../../tui/progress";
 import type { Invocation } from "../index";
 import { recordNewInvocations } from "../index";
 import type { ScanCache } from "../scan-cache";
+
+function nonEmptyString(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseTimestamp(value: unknown): string | undefined {
+	const str = nonEmptyString(value);
+	if (str) return str;
+	if (typeof value === "number" && Number.isFinite(value)) {
+		const date = new Date(value);
+		if (!Number.isNaN(date.getTime())) {
+			return date.toISOString();
+		}
+	}
+	return undefined;
+}
+
+function extractTimestamp(
+	obj: Record<string, unknown>,
+	msg: Record<string, unknown>,
+	block: Record<string, unknown> | undefined,
+	fallback: string,
+): string {
+	return (
+		parseTimestamp(block?.timestamp) ??
+		parseTimestamp(obj.timestamp) ??
+		parseTimestamp(obj.createdAt) ??
+		parseTimestamp(obj.created_at) ??
+		parseTimestamp(msg.timestamp) ??
+		parseTimestamp(msg.createdAt) ??
+		parseTimestamp(msg.created_at) ??
+		fallback
+	);
+}
+
+function extractEntryId(
+	obj: Record<string, unknown>,
+	msg: Record<string, unknown>,
+): string | undefined {
+	return (
+		nonEmptyString(obj.id) ??
+		nonEmptyString(obj.uuid) ??
+		nonEmptyString(obj.messageId) ??
+		nonEmptyString(obj.message_id) ??
+		nonEmptyString(msg.id)
+	);
+}
 
 export function parseCursorSessionFile(
 	filePath: string,
@@ -21,8 +70,16 @@ export function parseCursorSessionFile(
 		return results;
 	}
 
+	let fallbackTimestamp: string;
+	try {
+		fallbackTimestamp = statSync(filePath).mtime.toISOString();
+	} catch {
+		fallbackTimestamp = new Date(0).toISOString();
+	}
+
 	const lines = content.split("\n");
-	for (const line of lines) {
+	for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+		const line = lines[lineIndex]!;
 		if (!line.trim()) continue;
 		let entry: unknown;
 		try {
@@ -36,14 +93,18 @@ export function parseCursorSessionFile(
 
 		const role = obj.role as string | undefined;
 		const msg = obj.message as
-			| { content: Array<Record<string, unknown>> | string }
+			| (Record<string, unknown> & {
+					content: Array<Record<string, unknown>> | string;
+			  })
 			| undefined;
-		if (!msg) continue;
+		if (!msg || typeof msg !== "object") continue;
 
+		const entryId = extractEntryId(obj, msg);
 		const contentArr = Array.isArray(msg.content) ? msg.content : [];
 
 		if (role === "assistant") {
-			for (const block of contentArr) {
+			for (let blockIndex = 0; blockIndex < contentArr.length; blockIndex++) {
+				const block = contentArr[blockIndex];
 				if (
 					typeof block === "object" &&
 					block !== null &&
@@ -56,11 +117,22 @@ export function parseCursorSessionFile(
 						| string
 						| undefined;
 					if (skillName && knownSkills.has(skillName)) {
+						const toolCallId =
+							nonEmptyString(block.id) ??
+							nonEmptyString(block.tool_use_id) ??
+							nonEmptyString(block.call_id) ??
+							nonEmptyString(block.callId);
+						const eventId =
+							toolCallId ??
+							(entryId
+								? `${entryId}:tool:${blockIndex}`
+								: `line:${lineIndex}:tool:${blockIndex}`);
 						results.push({
 							skillName,
-							timestamp: new Date().toISOString(),
+							timestamp: extractTimestamp(obj, msg, block, fallbackTimestamp),
 							sessionId,
 							agent: "cursor",
+							eventId,
 						});
 					}
 				}
@@ -90,14 +162,20 @@ export function parseCursorSessionFile(
 			const commandRe =
 				/<command-name>\/?([a-zA-Z][\w-]*(?::[\w-]*)*)<\/command-name>/g;
 			let match: RegExpExecArray | null;
+			let matchIndex = 0;
 			while ((match = commandRe.exec(text)) !== null) {
+				const currentMatchIndex = matchIndex++;
 				const name = match[1]!;
 				if (knownSkills.has(name)) {
+					const eventId = entryId
+						? `${entryId}:cmd:${currentMatchIndex}`
+						: `line:${lineIndex}:cmd:${currentMatchIndex}`;
 					results.push({
 						skillName: name,
-						timestamp: new Date().toISOString(),
+						timestamp: extractTimestamp(obj, msg, undefined, fallbackTimestamp),
 						sessionId,
 						agent: "cursor",
+						eventId,
 					});
 				}
 			}
